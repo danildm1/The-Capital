@@ -1,0 +1,1966 @@
+=== СТРУКТУРА ПРОЕКТА ===
+.
+./404.html
+./ARCHITECTURE.md
+./README.md
+./api
+./api/_supabase.js
+./api/access.js
+./api/create-order.js
+./api/webhook
+./api/webhook/usdpay.js
+./capital.js
+./community.html
+./config.js
+./favicon.svg
+./full_project.txt
+./index.html
+./legal.html
+./library.html
+./philosophy.html
+./robots.txt
+./schema.sql
+./styles.css
+./system.html
+./vercel.json
+
+==========================================
+FILE: vercel.json
+==========================================
+{
+  "redirects": [
+    { "source": "/principles.html", "destination": "/philosophy.html", "permanent": true },
+    { "source": "/principles", "destination": "/philosophy.html", "permanent": true }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
+      ]
+    }
+  ]
+}
+
+==========================================
+FILE: schema.sql
+==========================================
+-- THE CAPITAL: схема базы данных для продаж и выдачи материалов (Supabase / PostgreSQL).
+-- Запускать целиком в SQL Editor. ВАЖНО: этот файл не исполнялся в проверочной среде (там нет PostgreSQL);
+-- выполните его сначала в тестовом проекте Supabase и пройдите чек-лист из docs/ARCHITECTURE.md.
+--
+-- Принципы:
+--  * цены и состав заказа определяет только сервер по таблице products (браузеру не доверяем);
+--  * деньги хранятся целыми центами;
+--  * каждое событие провайдера записывается один раз (unique provider+event_id), обработка идемпотентна;
+--  * доступ к материалам даёт только запись в entitlements, а её создаёт только функция mark_order_paid;
+--  * всё закрыто RLS; серверные функции вызываются ключом service_role на сервере (Vercel), не в браузере.
+
+create extension if not exists citext;
+
+-- ---------------------------------------------------------------- каталог
+create table if not exists public.products (
+  id            uuid primary key default gen_random_uuid(),
+  slug          text not null unique check (slug ~ '^[a-z0-9-]{2,40}$'),
+  kind          text not null check (kind in ('single', 'bundle')),
+  title         text not null,
+  direction_no  smallint,
+  price_cents   integer not null check (price_cents >= 0),
+  currency      text not null default 'USD' check (currency = upper(currency)),
+  active        boolean not null default true,
+  sort_order    smallint not null default 0,
+  created_at    timestamptz not null default now()
+);
+
+create table if not exists public.bundle_items (
+  bundle_id   uuid not null references public.products(id) on delete cascade,
+  product_id  uuid not null references public.products(id) on delete restrict,
+  primary key (bundle_id, product_id)
+);
+
+-- ---------------------------------------------------------------- заказы
+create table if not exists public.orders (
+  id                   uuid primary key default gen_random_uuid(),
+  email                citext not null,
+  status               text not null default 'pending'
+                       check (status in ('pending', 'paid', 'expired', 'failed', 'refunded')),
+  total_cents          integer not null check (total_cents >= 0),
+  currency             text not null default 'USD',
+  provider             text not null default 'usdpay',
+  provider_invoice_id  text,
+  idempotency_key      text unique,
+  created_at           timestamptz not null default now(),
+  expires_at           timestamptz,
+  paid_at              timestamptz,
+  unique (provider, provider_invoice_id)
+);
+create index if not exists orders_email_idx on public.orders (email);
+create index if not exists orders_status_idx on public.orders (status, created_at);
+
+create table if not exists public.order_items (
+  id               uuid primary key default gen_random_uuid(),
+  order_id         uuid not null references public.orders(id) on delete cascade,
+  product_id       uuid not null references public.products(id),
+  unit_price_cents integer not null check (unit_price_cents >= 0),
+  unique (order_id, product_id)
+);
+
+-- Журнал событий платёжного провайдера. Одно событие записывается один раз.
+create table if not exists public.payment_events (
+  id               uuid primary key default gen_random_uuid(),
+  provider         text not null,
+  event_id         text not null,
+  order_id         uuid references public.orders(id),
+  signature_valid  boolean not null,
+  payload          jsonb not null,
+  received_at      timestamptz not null default now(),
+  processed_at     timestamptz,
+  process_error    text,
+  unique (provider, event_id)
+);
+
+-- ---------------------------------------------------------------- доступ и материалы
+create table if not exists public.entitlements (
+  id          uuid primary key default gen_random_uuid(),
+  email       citext not null,
+  product_id  uuid not null references public.products(id),
+  order_id    uuid not null references public.orders(id),
+  granted_at  timestamptz not null default now(),
+  revoked_at  timestamptz,
+  unique (email, product_id)
+);
+create index if not exists entitlements_email_idx on public.entitlements (email);
+
+create table if not exists public.materials (
+  id            uuid primary key default gen_random_uuid(),
+  product_id    uuid not null references public.products(id),
+  title         text not null,
+  storage_path  text not null,            -- путь в закрытом bucket "materials"
+  version       integer not null default 1,
+  published     boolean not null default false,
+  created_at    timestamptz not null default now(),
+  unique (product_id, version)
+);
+
+-- ---------------------------------------------------------------- безопасность строк (RLS)
+alter table public.products       enable row level security;
+alter table public.bundle_items   enable row level security;
+alter table public.orders         enable row level security;
+alter table public.order_items    enable row level security;
+alter table public.payment_events enable row level security;
+alter table public.entitlements   enable row level security;
+alter table public.materials      enable row level security;
+
+-- Каталог можно читать всем (это публичная витрина).
+drop policy if exists products_read on public.products;
+create policy products_read on public.products for select using (active);
+drop policy if exists bundle_items_read on public.bundle_items;
+create policy bundle_items_read on public.bundle_items for select using (true);
+
+-- Пользователь видит только свои права доступа (по email из подтверждённого входа).
+drop policy if exists entitlements_own on public.entitlements;
+create policy entitlements_own on public.entitlements for select
+  using (revoked_at is null and email = lower(coalesce(auth.jwt() ->> 'email', ''))::citext);
+
+-- orders, order_items, payment_events, materials: политик нет, значит доступ только у service_role (сервер).
+
+-- ---------------------------------------------------------------- серверные функции
+-- Создать заказ. Цены берутся из таблицы products, а не от браузера. Возвращает id заказа.
+create or replace function public.create_order(p_email citext, p_slugs text[], p_idem text)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_existing uuid;
+  v_order    uuid;
+  v_count    integer;
+  v_bundles  integer;
+  v_total    integer;
+begin
+  if p_slugs is null or array_length(p_slugs, 1) is null then
+    raise exception 'empty_order';
+  end if;
+
+  if p_idem is not null then
+    select id into v_existing from orders where idempotency_key = p_idem;
+    if found then return v_existing; end if;
+  end if;
+
+  select count(*), count(*) filter (where kind = 'bundle'), coalesce(sum(price_cents), 0)
+    into v_count, v_bundles, v_total
+    from products
+   where slug = any (select distinct unnest(p_slugs)) and active;
+
+  if v_count <> (select count(distinct s) from unnest(p_slugs) s) then
+    raise exception 'unknown_or_inactive_product';
+  end if;
+  -- Комплект нельзя сочетать с отдельными направлениями: иначе человек заплатит дважды за одно и то же.
+  if v_bundles > 0 and v_count > 1 then
+    raise exception 'bundle_with_singles';
+  end if;
+
+  insert into orders (email, total_cents, idempotency_key, expires_at)
+  values (lower(p_email)::citext, v_total, p_idem, now() + interval '2 hours')
+  returning id into v_order;
+
+  insert into order_items (order_id, product_id, unit_price_cents)
+  select v_order, id, price_cents from products where slug = any (select distinct unnest(p_slugs)) and active;
+
+  return v_order;
+end;
+$$;
+
+-- Подтвердить оплату и выдать доступ. Безопасно вызывать повторно (идемпотентно).
+-- p_paid_cents: сумма, подтверждённая провайдером (сервер сверяет её с провайдером, а не берёт из браузера).
+create or replace function public.mark_order_paid(p_order_id uuid, p_paid_cents integer)
+returns table (granted integer, already_paid boolean)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_order   orders%rowtype;
+  v_granted integer := 0;
+begin
+  select * into v_order from orders where id = p_order_id for update;
+  if not found then raise exception 'order_not_found'; end if;
+
+  if v_order.status = 'paid' then
+    return query select 0, true;
+    return;
+  end if;
+  if v_order.status not in ('pending', 'expired') then
+    raise exception 'order_not_payable: %', v_order.status;
+  end if;
+  if p_paid_cents < v_order.total_cents then
+    raise exception 'underpaid';
+  end if;
+
+  update orders set status = 'paid', paid_at = now() where id = p_order_id;
+
+  insert into entitlements (email, product_id, order_id)
+  select v_order.email, x.product_id, p_order_id
+  from (
+    select oi.product_id
+      from order_items oi join products p on p.id = oi.product_id
+     where oi.order_id = p_order_id and p.kind = 'single'
+    union
+    select bi.product_id
+      from order_items oi
+      join products p on p.id = oi.product_id and p.kind = 'bundle'
+      join bundle_items bi on bi.bundle_id = p.id
+     where oi.order_id = p_order_id
+  ) x
+  on conflict (email, product_id) do nothing;
+  get diagnostics v_granted = row_count;
+
+  return query select v_granted, false;
+end;
+$$;
+
+revoke all on function public.create_order(citext, text[], text) from public, anon, authenticated;
+revoke all on function public.mark_order_paid(uuid, integer)     from public, anon, authenticated;
+grant execute on function public.create_order(citext, text[], text) to service_role;
+grant execute on function public.mark_order_paid(uuid, integer)     to service_role;
+
+-- ---------------------------------------------------------------- начальные данные
+insert into public.products (slug, kind, title, direction_no, price_cents, sort_order) values
+  ('foundations', 'single', 'THE FOUNDATIONS', 1, 200, 1),
+  ('business',    'single', 'THE BUSINESS',    2, 200, 2),
+  ('capital',     'single', 'THE CAPITAL',     3, 200, 3),
+  ('casefiles',   'single', 'THE CASE FILES',  4, 200, 4),
+  ('playbook',    'single', 'THE PLAYBOOK',    5, 200, 5),
+  ('all',         'bundle', 'Все пять направлений', null, 800, 10)
+on conflict (slug) do update set title = excluded.title, price_cents = excluded.price_cents;
+
+insert into public.bundle_items (bundle_id, product_id)
+select b.id, p.id from public.products b join public.products p on p.kind = 'single'
+ where b.slug = 'all'
+on conflict do nothing;
+
+-- Закрытое хранилище материалов (файлы отдаются сервером по временным ссылкам).
+insert into storage.buckets (id, name, public) values ('materials', 'materials', false)
+on conflict (id) do nothing;
+
+==========================================
+FILE: ARCHITECTURE.md
+==========================================
+# THE CAPITAL: коммерческая архитектура
+
+Статус: проект на стадии предзапуска. На сайте **нет** работающей оплаты, и это сделано намеренно: кнопки «Купить» открывают честное сообщение «Продажи ещё не открыты». Этот документ описывает, как подключить продажи так, чтобы после первых покупателей сайт не пришлось переписывать.
+
+## 1. Нужна ли база данных
+
+Да, но маленькая. Статического сайта достаточно для витрины, а вот пять вещей без базы не сделать надёжно:
+
+1. **Заказы**: кто, что и на какую сумму заказал.
+2. **Подтверждение оплаты**: провайдер присылает уведомление (вебхук), его нужно записать и обработать ровно один раз.
+3. **Права доступа**: кто какое направление купил (в том числе при покупке комплекта).
+4. **Выдача материалов**: файлы должны быть закрыты и отдаваться только тем, кто оплатил.
+5. **Учёт**: чтобы разобрать любой спор по оплате, нужна история событий.
+
+**Рекомендация: Supabase** (PostgreSQL + вход по email + закрытое файловое хранилище) и **функции Vercel** для серверной логики. Причины: один сервис вместо трёх, строгие таблицы и транзакции для денег, готовый вход без паролей, бесплатный уровень на старте.
+
+## 2. Схема
+
+```
+Браузер (статический сайт на Vercel)
+   │ 1. «Купить»: email + что покупаем
+   ▼
+POST /api/checkout ──► Supabase: create_order()  (цены берёт из таблицы products)
+   │                      │
+   │ 2. создаёт счёт у usdpay (сумма из базы, id заказа как ссылка)
+   ▼
+Ссылка на оплату usdpay ◄── возвращается браузеру, человек платит
+   │
+   │ 3. usdpay → POST /api/usdpay/webhook
+   ▼
+проверка подписи → запись в payment_events (один раз)
+   → сверка суммы и статуса с провайдером → mark_order_paid()
+   → entitlements (комплект раскрывается в пять прав)
+   → письмо со ссылкой для входа
+   │
+   │ 4. человек открывает «Мои материалы» (вход по ссылке из письма)
+   ▼
+GET /api/materials/:slug → проверка entitlements → временная ссылка (60 секунд) на файл из закрытого хранилища
+```
+
+## 3. Таблицы (файл `supabase/schema.sql`)
+
+| Таблица | Назначение |
+|---|---|
+| `products` | пять направлений и комплект; цена в центах: $2 = 200, $8 = 800 |
+| `bundle_items` | какие направления входят в комплект |
+| `orders`, `order_items` | заказ и его состав; цена каждой позиции фиксируется на момент заказа |
+| `payment_events` | журнал событий провайдера; уникальность `(provider, event_id)` не даёт обработать одно событие дважды |
+| `entitlements` | право «этот email получил это направление»; уникальность не даёт выдать дважды |
+| `materials` | файлы материалов (путь в закрытом хранилище, версия, опубликован ли) |
+
+Функции `create_order` и `mark_order_paid` работают в транзакции и доступны только серверу.
+
+## 4. Правила, которые нельзя нарушать
+
+1. **Цену и состав заказа определяет сервер.** Цифры на сайте только для показа.
+2. **Оплату подтверждает только вебхук от провайдера** после проверки подписи и сверки суммы. Возврат человека на страницу «спасибо» оплатой не считается.
+3. **Каждое событие обрабатывается один раз** (идемпотентность).
+4. **Ключ `service_role` Supabase хранится только на сервере**, в браузер он не попадает.
+5. **Файлы материалов закрыты.** Отдаются по временным ссылкам после проверки права доступа.
+6. **Комплект и отдельные направления в одном заказе не смешиваются**, чтобы не брать деньги дважды.
+7. **Email приводится к нижнему регистру**, на него завязаны права доступа.
+
+## 5. Оплата через usdpay: что нужно от вас
+
+Серверная часть оплаты **не написана**, потому что для неё нужна документация провайдера, а предполагать формат запросов и подписи нельзя. Для реализации нужны:
+
+- как создаётся счёт (адрес запроса, поля, как передать ссылку на наш заказ, адрес возврата и адрес вебхука);
+- формат вебхука и **способ проверки подписи**;
+- список статусов (оплачен, частично оплачен, переплачен, просрочен);
+- что происходит при **недоплате и переплате** (для криптовалют это обычное дело);
+- срок жизни счёта и возможность проверить статус запросом (для сверки зависших заказов);
+- сеть и валюта (например, USDT и в какой сети) и комиссии.
+
+Опыт подключения usdpay в вашем другом проекте полезен как справка, но его код и настройки сюда не переносятся: у THE CAPITAL своя база и свои ключи.
+
+## 6. Выдача материалов
+
+Рекомендуемый вариант: каждый материал в виде PDF в закрытом хранилище, страница «Мои материалы» показывает купленное и выдаёт временную ссылку. Позже можно сделать чтение прямо на сайте и водяной знак с email покупателя. Формат ещё не выбран: это зависит от того, как будут написаны материалы.
+
+## 7. Вход покупателя
+
+Вход по ссылке из письма (Supabase Auth, passwordless). Право доступа привязано к email заказа: даже если человек купил, не заходя в кабинет, он получит доступ, открыв ссылку из письма. Нужна настроенная отправка писем (встроенная в Supabase для тестов, для рабочей версии отдельный почтовый сервис).
+
+## 8. Порядок запуска (чек-лист)
+
+1. Создать проект Supabase; выполнить `supabase/schema.sql` в тестовом проекте; проверить: создание заказа, повторный вызов `mark_order_paid` (второй раз ничего не выдаёт), недоплата отклоняется.
+2. Получить документацию usdpay и тестовый режим.
+3. Написать три функции: `/api/checkout`, `/api/usdpay/webhook`, `/api/materials/[slug]`, и страницу «Мои материалы».
+4. Проверить на тестовых платежах: оплата, недоплата, переплата, повтор вебхука, закрытие страницы до возврата.
+5. Подготовить и опубликовать правовые документы (условия, конфиденциальность, возврат).
+6. Загрузить первые материалы в закрытое хранилище.
+7. Только после этого в `assets/config.js` поставить `paymentsEnabled: true`.
+
+## 9. Вопросы, которые решаете вы
+
+- Какая политика возвратов (криптоплатежи обычно необратимы, это нужно сказать честно) и кто её формулирует юридически.
+- Юридическое лицо или ИП, страна, налоги с продаж цифровых товаров.
+- Нужна ли регистрация по email до покупки или достаточно email в заказе (рекомендовано второе).
+- Формат материалов и срок доступа (бессрочно или ограничено).
+- Домен и почтовый сервис.
+
+## 10. Что сознательно отложено
+
+Реферальная механика, бесплатные материалы с публичными фрагментами, бот в Telegram, сообщество с входом по подписке: каждое из этого добавляется поверх этой схемы отдельными таблицами и не требует её переделки.
+
+==========================================
+FILE: config.js
+==========================================
+/* Настройки коммерческой части. Пока оплата НЕ подключена: paymentsEnabled = false.
+   Включайте только после того, как сервер (см. docs/ARCHITECTURE.md) принимает заказы и подтверждает оплату. */
+window.CAPITAL_CONFIG = {
+  paymentsEnabled: false,
+  checkoutEndpoint: '/api/checkout',
+  currency: 'USD',
+  provider: 'usdpay',
+};
+
+==========================================
+FILE: capital.js
+==========================================
+(function () {
+  'use strict';
+  var root = document.documentElement;
+  root.classList.add('js');
+
+  // ---------- Мобильное меню ----------
+  var btn = document.querySelector('.menu-btn');
+  var nav = document.getElementById('site-nav');
+  if (btn && nav) {
+    var setOpen = function (open) {
+      nav.setAttribute('data-open', open ? 'true' : 'false');
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      btn.textContent = open ? 'Закрыть' : 'Меню';
+    };
+    setOpen(false);
+    btn.addEventListener('click', function () { setOpen(nav.getAttribute('data-open') !== 'true'); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && nav.getAttribute('data-open') === 'true') { setOpen(false); btn.focus(); }
+    });
+    nav.addEventListener('click', function (e) { if (e.target.closest('a')) setOpen(false); });
+  }
+
+  // ---------- Покупка ----------
+  // Цены здесь только для показа. Настоящую цену и состав заказа определяет сервер по своей базе.
+  var CATALOG = {
+    foundations: { title: 'THE FOUNDATIONS', price: 2 },
+    business: { title: 'THE BUSINESS', price: 2 },
+    capital: { title: 'THE CAPITAL', price: 2 },
+    casefiles: { title: 'THE CASE FILES', price: 2 },
+    playbook: { title: 'THE PLAYBOOK', price: 2 },
+    all: { title: 'Все пять направлений', price: 8 }
+  };
+  var cfg = window.CAPITAL_CONFIG || { paymentsEnabled: false };
+  var dialog = null, lastFocus = null;
+
+  function build() {
+    if (dialog) return dialog;
+    dialog = document.createElement('dialog');
+    dialog.className = 'buy';
+    dialog.setAttribute('aria-labelledby', 'buy-title');
+    dialog.innerHTML =
+      '<form method="dialog" class="buy__body" novalidate>' +
+      '<h2 id="buy-title"></h2><div class="buy__content"></div>' +
+      '<p class="buy__error" role="alert"></p>' +
+      '<div class="buy__actions"></div></form>';
+    document.body.appendChild(dialog);
+    dialog.addEventListener('close', function () { if (lastFocus && lastFocus.focus) lastFocus.focus(); });
+    dialog.addEventListener('click', function (e) { if (e.target === dialog) dialog.close(); });
+    return dialog;
+  }
+
+  function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; }
+
+  function open(slug, trigger) {
+    var item = CATALOG[slug];
+    if (!item) return;
+    lastFocus = trigger;
+    var d = build();
+    var title = d.querySelector('#buy-title');
+    var content = d.querySelector('.buy__content');
+    var err = d.querySelector('.buy__error');
+    var actions = d.querySelector('.buy__actions');
+    content.textContent = ''; actions.textContent = ''; err.textContent = '';
+
+    var row = el('div', 'buy__item');
+    row.appendChild(el('span', '', item.title));
+    row.appendChild(el('span', '', '$' + item.price));
+
+    var close = el('button', 'btn btn--plain btn--small', 'Закрыть');
+    close.type = 'button';
+    close.addEventListener('click', function () { d.close(); });
+
+    if (!cfg.paymentsEnabled) {
+      title.textContent = 'Продажи ещё не открыты';
+      content.appendChild(row);
+      content.appendChild(el('p', '', 'Мы публикуем первые материалы библиотеки. Оплата через usdpay будет подключена к моменту открытия продаж: до этого момента купить материалы нельзя, и списаний не происходит.'));
+      actions.appendChild(close);
+    } else {
+      title.textContent = 'Оформление заказа';
+      content.appendChild(row);
+      content.appendChild(el('p', '', 'Укажите email: на него придёт доступ к купленным материалам.'));
+      var label = el('label', '', 'Email'); label.setAttribute('for', 'buy-email');
+      var input = el('input'); input.type = 'email'; input.id = 'buy-email'; input.autocomplete = 'email'; input.required = true;
+      content.appendChild(label); content.appendChild(input);
+      var go = el('button', 'btn btn--small', 'Перейти к оплате'); go.type = 'button';
+      go.addEventListener('click', function () { checkout(slug, input, err, go); });
+      actions.appendChild(go); actions.appendChild(close);
+    }
+    if (typeof d.showModal === 'function') d.showModal(); else d.setAttribute('open', '');
+  }
+
+  // Заказ создаёт сервер: он читает цену из своей базы и возвращает ссылку на оплату у провайдера.
+  function checkout(slug, input, err, go) {
+    var email = (input.value || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { err.textContent = 'Введите корректный email.'; input.focus(); return; }
+    err.textContent = ''; go.disabled = true;
+    fetch(cfg.checkoutEndpoint, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [slug], email: email })
+    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (res.ok && res.body && typeof res.body.url === 'string' && /^https:\/\//.test(res.body.url)) { window.location.assign(res.body.url); return; }
+        throw new Error('checkout');
+      })
+      .catch(function () { err.textContent = 'Не удалось создать заказ. Попробуйте ещё раз позже.'; go.disabled = false; });
+  }
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-buy]');
+    if (!t) return;
+    e.preventDefault();
+    open(t.getAttribute('data-buy'), t);
+  });
+})();
+
+==========================================
+FILE: index.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THE CAPITAL. Private Business Intelligence</title>
+<meta name="description" content="Частная библиотека о капитале, торговле и предпринимательстве: пять самостоятельных направлений от фундамента экономики до практических расчётов для собственного дела.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="THE CAPITAL. Private Business Intelligence">
+<meta property="og:description" content="Частная библиотека о капитале, торговле и предпринимательстве: пять самостоятельных направлений от фундамента экономики до практических расчётов для собственного дела.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<p class="hero__status">Библиотека готовится к открытию. Продажи начнутся после выхода первых материалов.</p>
+<h1><span>Капитал создают.</span> <span>Его не находят.</span></h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols">
+<p class="lede">THE CAPITAL — частная библиотека о том, как возникает ценность, как считается бизнес и как деньги становятся капиталом. Пять направлений, которые читаются по отдельности и работают как одна система.</p>
+<div class="hero__actions">
+<a class="btn" href="library.html">Открыть библиотеку</a>
+<a class="textlink" href="system.html">Как устроена система</a>
+</div>
+</div>
+</div>
+</section>
+
+<div class="wrap ledger">
+
+<section class="sec">
+<p class="sec__label">Позиция</p>
+<div class="sec__body">
+<h2>Не рецепт заработка, а способ мышления.</h2>
+<div class="prose">
+<p>Большинство предложений о деньгах продают результат: сколько, как быстро, без усилий. Мы начинаем с другого вопроса: откуда берётся доход и за счёт чего он повторяется. Кто умеет на него отвечать, тот отличает бизнес от спекуляции, а расчёт от надежды.</p>
+<p>THE CAPITAL не обещает дохода. Мы даём знания, способ счёта и последовательность действий. Решения и риск остаются за вами, как в любом настоящем деле.</p>
+</div>
+</div>
+</section>
+
+<section class="sec" id="directions">
+<p class="sec__label">Библиотека</p>
+<div class="sec__body">
+<h2>Пять направлений. Каждое самостоятельно.</h2>
+<ul class="accounts">
+<li class="acct">
+<span class="acct__no">01</span>
+<div>
+<p class="acct__line"><a class="acct__link acct__name" href="library.html#foundations">THE FOUNDATIONS</a><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></p>
+<p class="acct__desc">Основы предпринимательства, экономики и финансового мышления.</p>
+</div>
+</li><li class="acct">
+<span class="acct__no">02</span>
+<div>
+<p class="acct__line"><a class="acct__link acct__name" href="library.html#business">THE BUSINESS</a><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></p>
+<p class="acct__desc">Торговля, поставки, дистрибуция и продажи.</p>
+</div>
+</li><li class="acct">
+<span class="acct__no">03</span>
+<div>
+<p class="acct__line"><a class="acct__link acct__name" href="library.html#capital">THE CAPITAL</a><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></p>
+<p class="acct__desc">Управление деньгами, инвестиции и финансовые стратегии.</p>
+</div>
+</li><li class="acct">
+<span class="acct__no">04</span>
+<div>
+<p class="acct__line"><a class="acct__link acct__name" href="library.html#casefiles">THE CASE FILES</a><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></p>
+<p class="acct__desc">Разборы компаний, предпринимателей, сделок и ошибок.</p>
+</div>
+</li><li class="acct">
+<span class="acct__no">05</span>
+<div>
+<p class="acct__line"><a class="acct__link acct__name" href="library.html#playbook">THE PLAYBOOK</a><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></p>
+<p class="acct__desc">Расчёты, шаблоны и пошаговые руководства для запуска проекта.</p>
+</div>
+</li>
+</ul>
+<dl class="totals">
+<div><dt>Пять направлений по отдельности</dt><dd>$10</dd></div>
+<div><dt>Комплектная цена</dt><dd>минус $2</dd></div>
+<div class="totals__sum"><dt>Все пять направлений</dt><dd>$8</dd></div>
+</dl>
+<p class="note">Каждое направление можно приобрести отдельно или все вместе. <a href="library.html#catalog">Перейти к каталогу</a></p>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Подход</p>
+<div class="sec__body">
+<h2>Спекуляция и бизнес — разные занятия.</h2>
+<div class="prose"><p>Мы не вешаем ярлыки заранее. К любой модели заработка, будь то криптовалютная торговля, арбитраж или чей-то «проверенный способ», мы задаём одни и те же вопросы.</p></div>
+<div class="tablewrap">
+<table class="compare">
+<caption>Обобщённое сравнение двух подходов. Конкретные модели мы разбираем отдельно, по их реальной экономике.</caption>
+<thead><tr><th scope="col">Вопрос</th><th scope="col">Спекуляция</th><th scope="col">Бизнес</th></tr></thead>
+<tbody>
+<tr><th scope="row">Откуда доход</th><td>От изменения цены и решений других участников рынка</td><td>От продукта или услуги, за которые платит клиент</td></tr>
+<tr><th scope="row">Что с риском</th><td>Его легко недооценить, он проявляется внезапно</td><td>Его можно посчитать заранее: издержки, спрос, поставки</td></tr>
+<tr><th scope="row">Горизонт</th><td>Дни и недели</td><td>Месяцы и годы</td></tr>
+<tr><th scope="row">Что накапливается</th><td>Результат отдельных сделок</td><td>Клиенты, процессы, репутация, активы</td></tr>
+<tr><th scope="row">Что нужно знать</th><td>Рынок и момент входа</td><td>Продукт, экономику, продажи, людей</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note"><a href="philosophy.html#spec">Как мы отличаем бизнес от схемы</a></p>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Система</p>
+<div class="sec__body">
+<h2>Знание нужно, чтобы действовать.</h2>
+<div class="prose">
+<p>Библиотека — первый шаг. За ней идёт практика: изучить рынок, выбрать товар, найти поставщика, посчитать себестоимость и маржу, проверить спрос и запустить продажи. Мы строим путь от изучения к первому собственному проекту.</p>
+</div>
+<p class="note"><a href="system.html">Весь путь: девять шагов</a></p>
+</div>
+</section>
+
+</div>
+
+<div class="band">
+<div class="wrap ledger">
+<section class="sec">
+<p class="sec__label">Комплект</p>
+<div class="sec__body">
+<h2>Все пять направлений вместе.</h2>
+<div class="prose"><p>Полная библиотека по цене, которая ниже суммы отдельных материалов. Оплата через usdpay.</p></div>
+<dl class="totals">
+<div><dt>Пять направлений по отдельности</dt><dd>$10</dd></div>
+<div><dt>Комплектная цена</dt><dd>минус $2</dd></div>
+<div class="totals__sum"><dt>Все пять направлений</dt><dd>$8</dd></div>
+</dl>
+<div class="acct__buy"><button class="btn btn--light" type="button" data-buy="all">Купить комплект за $8</button></div>
+<p class="note">Продажи откроются после выхода первых материалов.</p>
+</div>
+</section>
+</div>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: library.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Библиотека. THE CAPITAL</title>
+<meta name="description" content="Пять самостоятельных образовательных материалов THE CAPITAL: основы, бизнес, капитал, разборы и практические инструменты. Покупка отдельно или комплектом.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Библиотека. THE CAPITAL">
+<meta property="og:description" content="Пять самостоятельных образовательных материалов THE CAPITAL: основы, бизнес, капитал, разборы и практические инструменты. Покупка отдельно или комплектом.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html" aria-current="page">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<p class="hero__status">Продажи откроются после выхода первых материалов.</p>
+<h1>Библиотека</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols"><p class="lede">Пять направлений, пять самостоятельных материалов. Каждый имеет собственную ценность: берите нужный или всю библиотеку.</p></div>
+</div>
+</section>
+<div class="wrap ledger">
+<section class="sec" id="catalog">
+<p class="sec__label">Каталог</p>
+<div class="sec__body">
+<h2>Пять направлений.</h2>
+<ul class="accounts">
+<li class="acct" id="foundations">
+<span class="acct__no">01</span>
+<div>
+<h3 class="acct__line"><span class="acct__name">THE FOUNDATIONS</span><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></h3>
+<p class="acct__desc"><strong>Основы предпринимательства, экономики и финансового мышления.</strong> Фундамент, на котором строится всё остальное: как устроена экономика, что такое капитал и как думает человек, который его создаёт.</p>
+<ul class="acct__topics"><li>Предпринимательство и экономика</li><li>Финансовое мышление</li><li>Создание капитала</li></ul>
+<div class="acct__buy"><button class="btn btn--small" type="button" data-buy="foundations">Купить за $2</button></div>
+</div>
+</li><li class="acct" id="business">
+<span class="acct__no">02</span>
+<div>
+<h3 class="acct__line"><span class="acct__name">THE BUSINESS</span><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></h3>
+<p class="acct__desc"><strong>Торговля, поставки, дистрибуция и продажи.</strong> Как устроен коммерческий бизнес: от товара и поставщика до клиента, от посредничества до производства и построенных процессов продаж.</p>
+<ul class="acct__topics"><li>Торговля и товарный бизнес</li><li>Поставки, посредничество, дистрибуция</li><li>Производство и продажи</li></ul>
+<div class="acct__buy"><button class="btn btn--small" type="button" data-buy="business">Купить за $2</button></div>
+</div>
+</li><li class="acct" id="capital">
+<span class="acct__no">03</span>
+<div>
+<h3 class="acct__line"><span class="acct__name">THE CAPITAL</span><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></h3>
+<p class="acct__desc"><strong>Управление деньгами, инвестиции и финансовые стратегии.</strong> Что делать с деньгами, когда они появились: как накапливать, как распределять и как принимать инвестиционные решения без иллюзий.</p>
+<ul class="acct__topics"><li>Накопление и распределение капитала</li><li>Инвестиции</li><li>Финансовые стратегии</li></ul>
+<div class="acct__buy"><button class="btn btn--small" type="button" data-buy="capital">Купить за $2</button></div>
+</div>
+</li><li class="acct" id="casefiles">
+<span class="acct__no">04</span>
+<div>
+<h3 class="acct__line"><span class="acct__name">THE CASE FILES</span><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></h3>
+<p class="acct__desc"><strong>Разборы компаний, предпринимателей, сделок и ошибок.</strong> Аналитические разборы: как устроены известные компании и бизнес-модели, на чём они зарабатывали и где ошибались.</p>
+<ul class="acct__topics"><li>Компании и предприниматели</li><li>Бизнес-модели и сделки</li><li>Ошибки и их причины</li></ul>
+<div class="acct__buy"><button class="btn btn--small" type="button" data-buy="casefiles">Купить за $2</button></div>
+</div>
+</li><li class="acct" id="playbook">
+<span class="acct__no">05</span>
+<div>
+<h3 class="acct__line"><span class="acct__name">THE PLAYBOOK</span><span class="leader" aria-hidden="true"></span><span class="acct__price">$2</span></h3>
+<p class="acct__desc"><strong>Расчёты, шаблоны и пошаговые руководства для запуска проекта.</strong> Рабочие инструменты: как посчитать себестоимость и маржу, проверить спрос и шаг за шагом запустить собственный проект.</p>
+<ul class="acct__topics"><li>Расчёты и шаблоны</li><li>Инструменты</li><li>Пошаговые руководства</li></ul>
+<div class="acct__buy"><button class="btn btn--small" type="button" data-buy="playbook">Купить за $2</button></div>
+</div>
+</li>
+</ul>
+<p class="note">Содержание материалов публикуется по мере готовности. Цена каждого направления: $2.</p>
+</div>
+</section>
+</div>
+<div class="band">
+<div class="wrap ledger">
+<section class="sec" id="bundle">
+<p class="sec__label">Комплект</p>
+<div class="sec__body">
+<h2>Вся библиотека по специальной цене.</h2>
+<div class="prose"><p>Пять направлений одним заказом. Выгода: $2 по сравнению с покупкой по отдельности.</p></div>
+<dl class="totals">
+<div><dt>Пять направлений по отдельности</dt><dd>$10</dd></div>
+<div><dt>Комплектная цена</dt><dd>минус $2</dd></div>
+<div class="totals__sum"><dt>Все пять направлений</dt><dd>$8</dd></div>
+</dl>
+<div class="acct__buy"><button class="btn btn--light" type="button" data-buy="all">Купить комплект за $8</button></div>
+<p class="note">Оплата через usdpay. Порядок выдачи материалов после оплаты будет описан до открытия продаж.</p>
+</div>
+</section>
+</div>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: community.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сообщество. THE CAPITAL</title>
+<meta name="description" content="Приватное сообщество THE CAPITAL: концепция следующего этапа. Сообщество ещё не открыто.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Сообщество. THE CAPITAL">
+<meta property="og:description" content="Приватное сообщество THE CAPITAL: концепция следующего этапа. Сообщество ещё не открыто.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html" aria-current="page">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<p class="hero__status">Сообщество ещё не открыто. Даты открытия нет.</p>
+<h1>Сообщество</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols"><p class="lede">Приватное сообщество THE CAPITAL — следующий этап после библиотеки. Здесь описано, каким мы хотим его построить.</p></div>
+</div>
+</section>
+<div class="wrap ledger">
+<section class="sec">
+<p class="sec__label">Замысел</p>
+<div class="sec__body">
+<h2>Не клуб по интересам, а рабочая среда.</h2>
+<div class="prose">
+<p>Мало получить знания. Важно, чтобы рядом были люди, которые идут тем же путём, и чтобы было с кем сверить расчёт, обсудить поставщика или разобрать неудачный запуск.</p>
+<p>Мы хотим, чтобы человек не оставался один после покупки обучения, а переходил к реальным предпринимательским действиям.</p>
+</div>
+<dl class="defs">
+<div><dt>Сопровождение</dt><dd>Помощь на пути от первого расчёта до запуска.</dd></div>
+<div><dt>Обмен опытом</dt><dd>Разборы реальных решений: что сработало, что нет и почему.</dd></div>
+<div><dt>Команды</dt><dd>Объединение участников для общих коммерческих задач.</dd></div>
+<div><dt>Практические проекты</dt><dd>Изучение товарных рынков, работа с поставщиками, создание интернет-магазинов, запуск продаж и анализ результатов.</dd></div>
+</dl>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Принципы</p>
+<div class="sec__body">
+<h2>Результат определяет работа.</h2>
+<div class="prose">
+<p>Продвижение и вознаграждение участников должны зависеть от реальной работы и результатов, а не от привлечения новых покупателей. Мы изучаем принципы организованной дистрибуции, командной работы и сопровождения, но строим собственную систему.</p>
+<p>Мы не обещаем доход и не гарантируем результат. Сообщество даст среду и инструменты. Решения останутся за каждым участником.</p>
+</div>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Сейчас</p>
+<div class="sec__body">
+<h2>Начать можно с библиотеки.</h2>
+<div class="prose"><p>Сообщество открывается после того, как будет готова образовательная основа. Пока доступна только она.</p></div>
+<div class="acct__buy"><a class="btn" href="library.html">Перейти в библиотеку</a></div>
+</div>
+</section>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: philosophy.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Философия. THE CAPITAL</title>
+<meta name="description" content="Принципы THE CAPITAL: восемь опор создания капитала, пять вопросов, которые отличают бизнес от схемы, и книги, на идеях которых мы строим библиотеку.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Философия. THE CAPITAL">
+<meta property="og:description" content="Принципы THE CAPITAL: восемь опор создания капитала, пять вопросов, которые отличают бизнес от схемы, и книги, на идеях которых мы строим библиотеку.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html" aria-current="page">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<h1>Философия</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols"><p class="lede">Мы не ищем быстрые деньги. Мы учимся создавать капитал: через знания, предпринимательство и последовательные действия.</p></div>
+</div>
+</section>
+<div class="wrap ledger">
+<section class="sec">
+<p class="sec__label">Позиция</p>
+<div class="sec__body">
+<h2>Богатство — следствие, а не цель сама по себе.</h2>
+<div class="prose">
+<p>Быстрые деньги привлекательны тем, что не требуют понимания. Но то, что не понято, нельзя ни повторить, ни масштабировать, ни защитить. Мы идём другим путём: сначала понимание, затем расчёт, затем действие.</p>
+<p>Это не значит, что всё, что быстро, — обман. Мы не вешаем ярлыки, мы анализируем: откуда берётся доход, кто несёт риск, каковы издержки и последствия. Этому и посвящена библиотека.</p>
+</div>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Основа</p>
+<div class="sec__body">
+<h2>Восемь опор.</h2>
+<div class="prose"><p>Они выросли из классических книг о деньгах и предпринимательстве, прежде всего из системы Наполеона Хилла, но сформулированы нами и проверяются практикой.</p></div>
+<dl class="defs"><div><dt>Определённая цель</dt><dd>Капитал не складывается из намерений. Нужна цель с цифрами, сроком и ответом на вопрос «зачем».</dd></div><div><dt>Желание, которое выдерживает сопротивление</dt><dd>Желание, не исчезающее после первой неудачи, — рабочий ресурс. Всё остальное — настроение.</dd></div><div><dt>Убеждённость, проверенная фактами</dt><dd>Вера в дело нужна, но не заменяет расчёт. Мы проверяем её спросом, ценой и результатом.</dd></div><div><dt>Специальные знания</dt><dd>Общих советов недостаточно. Капитал растёт там, где человек знает конкретный рынок, товар или процесс лучше других.</dd></div><div><dt>План</dt><dd>План — это последовательность проверяемых шагов, а не список пожеланий.</dd></div><div><dt>Решительность</dt><dd>Решение принимается на основе данных и вовремя. Откладывание — тоже решение, и у него есть цена.</dd></div><div><dt>Настойчивость</dt><dd>Первые версии почти всегда неудачны. Результат даёт умение исправлять и продолжать, а не начинать заново.</dd></div><div><dt>Организованное сотрудничество</dt><dd>Серьёзный бизнес не строится в одиночку: партнёры, поставщики, команда, наставники.</dd></div></dl>
+</div>
+</section>
+
+<section class="sec" id="spec">
+<p class="sec__label">Анализ</p>
+<div class="sec__body">
+<h2>Как отличить бизнес от схемы.</h2>
+<div class="prose"><p>Пять вопросов, которые мы задаём любой модели заработка: от криптовалютных спекуляций и арбитража до «проверенных» способов, которые предлагают в интернете.</p></div>
+<dl class="defs"><div><dt>Откуда берётся доход</dt><dd>Назовите конкретный источник: продукт, услугу, разницу цен, чужие взносы. Если источник нельзя назвать, это сигнал.</dd></div><div><dt>Кто платит и за что</dt><dd>Есть ли человек, который получает ценность и платит за неё добровольно и осознанно?</dd></div><div><dt>Что будет, если новые участники перестанут приходить</dt><dd>Модель, живущая на притоке новых людей, не бизнес. Нужен ответ без этого притока.</dd></div><div><dt>Сколько стоит ошибка</dt><dd>Издержки, комиссии, налоги, штрафы и потери должны быть посчитаны до первой сделки.</dd></div><div><dt>Что говорит закон</dt><dd>Правовые последствия зависят от страны и формы деятельности. Их выясняют до начала, а не после.</dd></div></dl>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Источники идей</p>
+<div class="sec__body">
+<h2>Книги, к которым мы обращаемся.</h2>
+<dl class="defs"><div><dt>Наполеон Хилл<br><em>«Думай и богатей»</em></dt><dd>система из определённой цели, знаний, плана, настойчивости и организованного сотрудничества.</dd></div><div><dt>Роберт Кийосаки<br><em>«Квадрант денежного потока»</em></dt><dd>различие между работой по найму, самозанятостью, владением бизнесом и инвестированием как способами получать доход.</dd></div><div><dt>Джордж Клейсон<br><em>«Самый богатый человек в Вавилоне»</em></dt><dd>дисциплина обращения с деньгами: откладывать часть дохода, беречь капитал, заставлять его работать.</dd></div><div><dt>Бодо Шефер<br><em>«Путь к финансовой независимости; Мани, или Азбука денег»</em></dt><dd>финансовая независимость как осознанная цель и простое объяснение основ обращения с деньгами.</dd></div><div><dt>Евгений Черняк<br><em>«Big Money»</em></dt><dd>книги, к которым мы обращаемся при разборе практических вопросов о деньгах и бизнесе.</dd></div></dl>
+<p class="note">Это наша трактовка идей, а не пересказ и не цитирование книг. Прямые цитаты мы используем только дословные и с указанием источника.</p>
+</div>
+</section>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: legal.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Правовая информация. THE CAPITAL</title>
+<meta name="description" content="Правовая информация THE CAPITAL: характер материалов, условия использования, конфиденциальность и возврат.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Правовая информация. THE CAPITAL">
+<meta property="og:description" content="Правовая информация THE CAPITAL: характер материалов, условия использования, конфиденциальность и возврат.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<h1>Правовая информация</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+</div>
+</section>
+<div class="wrap ledger">
+<section class="sec">
+<p class="sec__label">Характер материалов</p>
+<div class="sec__body">
+<h2>Образование, а не рекомендация.</h2>
+<div class="prose">
+<p>Материалы THE CAPITAL носят образовательный характер. Они не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Результаты зависят от решений и обстоятельств каждого человека, дохода мы не обещаем и не гарантируем.</p>
+</div>
+</div>
+</section>
+<section class="sec" id="conditions">
+<p class="sec__label">Условия</p>
+<div class="sec__body">
+<h2>Условия, конфиденциальность и возврат.</h2>
+<div class="prose">
+<p>Условия использования, политика конфиденциальности и условия возврата будут опубликованы здесь до начала продаж. До этого момента оплата на сайте не принимается.</p>
+</div>
+</div>
+</section>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: system.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Система. THE CAPITAL</title>
+<meta name="description" content="Путь THE CAPITAL от обучения к практическому запуску собственного бизнеса: девять шагов от знаний до масштабирования.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Система. THE CAPITAL">
+<meta property="og:description" content="Путь THE CAPITAL от обучения к практическому запуску собственного бизнеса: девять шагов от знаний до масштабирования.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html" aria-current="page">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<h1>Система</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols"><p class="lede">Знание без практики остаётся знанием. Поэтому THE CAPITAL устроен как путь: от изучения к первому собственному проекту.</p></div>
+</div>
+</section>
+<div class="wrap ledger">
+<section class="sec">
+<p class="sec__label">Путь</p>
+<div class="sec__body path-wrap">
+<div class="phase"><h2>Знание</h2><span class="status">Библиотека готовится</span></div>
+<ol class="path"><li><div><h3>Знакомство с THE CAPITAL</h3><p>Понять философию и подход: капитал создают, а не находят.</p></div></li><li><div><h3>Изучение пяти направлений</h3><p>Основы, бизнес, капитал, разборы и практические инструменты.</p></div></li><li><div><h3>Фундаментальные знания</h3><p>Предпринимательство, торговля, финансы: язык и логика, без которых не принять решения.</p></div></li></ol>
+<div class="phase"><h2>Практика</h2><span class="status">Инструменты готовятся в направлении THE PLAYBOOK</span></div>
+<ol class="path"><li><div><h3>Переход к практической работе</h3><p>От чтения к первым расчётам и решениям.</p></div></li><li><div><h3>Изучение рынка</h3><p>Выбор товара или бизнес-модели на основе спроса, конкуренции и ваших возможностей.</p></div></li><li><div><h3>Поставщики и расчёт</h3><p>Поиск поставщиков, себестоимость, маржинальность и потенциальная прибыль.</p></div></li><li><div><h3>Коммерческий проект и проверка спроса</h3><p>Первая версия проекта и проверка того, готов ли рынок платить.</p></div></li></ol>
+<div class="phase"><h2>Рост</h2><span class="status">Сопровождение планируется</span></div>
+<ol class="path"><li><div><h3>Запуск продаж и анализ результатов</h3><p>Реальные продажи и честный разбор цифр: что работает, что нет.</p></div></li><li><div><h3>Масштабирование</h3><p>Постепенный рост бизнеса на основе проверенных результатов.</p></div></li></ol>
+<p class="note">Девять шагов нумеруются подряд. Сейчас доступна только первая часть пути: библиотека. Остальные этапы мы открываем по мере готовности и не обещаем сроков, которых не можем подтвердить.</p>
+</div>
+</section>
+
+<section class="sec">
+<p class="sec__label">Расчёт</p>
+<div class="sec__body">
+<h2>Любой проект начинается с экономики.</h2>
+<div class="prose"><p>Прежде чем запускать продажи, нужно понять, из чего складывается итог. Схема показывает структуру расчёта: из выручки вычитаются себестоимость, логистика, комиссии и прочие издержки, а остаётся маржа. Именно такие расчёты мы разбираем в направлении THE PLAYBOOK.</p></div>
+<figure class="figure">
+<svg viewBox="0 0 640 248" role="img" aria-labelledby="fig-t fig-d">
+<title id="fig-t">Структура расчёта прибыли</title>
+<desc id="fig-d">Горизонтальные полосы: выручка, себестоимость, логистика и комиссии, прочие издержки, итоговая маржа. Пропорции условные.</desc>
+<line class="fig-line" x1="170" y1="12" x2="170" y2="228"/>
+<text class="fig-text" x="0" y="32">Выручка</text><rect class="fig-bar" x="170" y="14" width="440" height="26"/>
+<text class="fig-text" x="0" y="80">Себестоимость</text><rect class="fig-bar" x="170" y="62" width="220" height="26"/>
+<text class="fig-text" x="0" y="128">Логистика и комиссии</text><rect class="fig-bar" x="390" y="110" width="90" height="26"/>
+<text class="fig-text" x="0" y="176">Прочие издержки</text><rect class="fig-bar" x="480" y="158" width="50" height="26"/>
+<text class="fig-text" x="0" y="224">Маржа</text><rect class="fig-bar" x="530" y="206" width="80" height="26"/><line class="fig-total" x1="530" y1="238" x2="610" y2="238"/><line class="fig-total" x1="530" y1="242" x2="610" y2="242"/>
+</svg>
+<figcaption>Схема. Пропорции условные: она показывает структуру расчёта, а не реальные данные.</figcaption>
+</figure>
+</div>
+</section>
+</div>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: 404.html
+==========================================
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Страница не найдена. THE CAPITAL</title>
+<meta name="description" content="Страница не найдена.">
+<meta name="theme-color" content="#0c2236">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Страница не найдена. THE CAPITAL">
+<meta property="og:description" content="Страница не найдена.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&amp;family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&amp;display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Перейти к содержанию</a>
+<header class="mast">
+<div class="wrap mast__row">
+<a class="brand" href="index.html" aria-label="THE CAPITAL, на главную">
+<span class="brand__name">THE CAPITAL</span>
+<span class="brand__tag">Private Business Intelligence</span>
+</a>
+<button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav">Меню</button>
+<nav id="site-nav" class="nav" aria-label="Основная навигация">
+<a href="library.html">Библиотека</a>
+<a href="philosophy.html">Философия</a>
+<a href="system.html">Система</a>
+<a href="community.html">Сообщество</a>
+<a class="nav__buy" href="library.html#catalog">Купить материалы</a>
+</nav>
+</div>
+</header>
+<main id="main">
+
+<section class="hero">
+<div class="wrap">
+<h1>Такой страницы нет.</h1>
+<div class="hero__rule" aria-hidden="true"></div>
+<div class="hero__cols"><div class="hero__actions"><a class="btn" href="index.html">На главную</a><a class="textlink" href="library.html">В библиотеку</a></div></div>
+</div>
+</section>
+</main>
+<footer class="foot">
+<div class="wrap foot__grid">
+<div>
+<p class="foot__brand">THE CAPITAL</p>
+<p class="foot__motto">Build knowledge. Build capital. Build your business.</p>
+<small>Материалы THE CAPITAL носят образовательный характер и не являются индивидуальной инвестиционной, юридической или налоговой рекомендацией. Дохода мы не обещаем и не гарантируем.</small>
+</div>
+<nav aria-label="Разделы">
+<ul>
+<li><a href="library.html">Библиотека</a></li>
+<li><a href="philosophy.html">Философия</a></li>
+<li><a href="system.html">Система</a></li>
+<li><a href="community.html">Сообщество</a></li>
+</ul>
+</nav>
+<nav aria-label="Правовая информация">
+<ul>
+<li><a href="legal.html">Правовая информация</a></li>
+<li><a href="legal.html#conditions">Условия и возврат</a></li>
+</ul>
+</nav>
+</div>
+</footer>
+<script src="config.js"></script>
+<script src="capital.js"></script>
+</body>
+</html>
+
+==========================================
+FILE: styles.css
+==========================================
+/* THE CAPITAL — дизайн-система «Гроссбух».
+   Основа: бумага бухгалтерских книг, тёмно-синие чернила, красное поле с двойной линией. */
+
+:root {
+  --paper: #ecefe8;
+  --panel: #f6f7f2;
+  --ink: #15202b;
+  --ink-2: #3a4650;
+  --muted: #55606a;
+  --rule: #c5cbc0;
+  --rule-strong: #8d978f;
+  --navy: #0c2236;
+  --navy-2: #123049;
+  --on-navy: #e9ede7;
+  --on-navy-muted: #a9b8c3;
+  --on-navy-rule: #2f4659;
+  --red: #9e2a2b;
+  --red-on-navy: #e8908c;
+
+  --serif: "Source Serif 4", "Source Serif Pro", Georgia, "Times New Roman", serif;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  --gutter: clamp(1.25rem, 4vw, 3.5rem);
+  --margin: 13.5rem;
+  --measure: 38rem;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 1.0625rem;
+  line-height: 1.68;
+  font-feature-settings: "kern", "liga", "onum";
+  text-rendering: optimizeLegibility;
+}
+img, svg { max-width: 100%; display: block; }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 1px; }
+.band :focus-visible, .mast--dark :focus-visible { outline-color: var(--on-navy); }
+::selection { background: var(--navy); color: var(--on-navy); }
+
+.skip {
+  position: absolute; left: 1rem; top: -4rem; z-index: 100;
+  background: var(--ink); color: var(--paper); padding: .6rem 1rem; font: 500 .9rem var(--sans);
+}
+.skip:focus { top: 1rem; }
+
+.wrap { max-width: 80rem; margin-inline: auto; padding-inline: var(--gutter); }
+
+/* ---------- Шапка ---------- */
+.mast { border-bottom: 1px solid var(--rule-strong); background: var(--paper); position: relative; z-index: 20; }
+.mast__row { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; min-height: 4.5rem; }
+.brand { text-decoration: none; display: flex; flex-direction: column; line-height: 1.1; }
+.brand:hover { text-decoration: none; }
+.brand__name { font: 700 1.35rem/1 var(--serif); letter-spacing: .14em; }
+.brand__tag { font: 500 .625rem/1.2 var(--sans); letter-spacing: .24em; text-transform: uppercase; color: var(--muted); margin-top: .4rem; }
+.nav { display: flex; gap: clamp(1rem, 2.6vw, 2.25rem); align-items: center; font: 500 .9375rem var(--sans); }
+.nav a { text-decoration: none; padding: .35rem 0; border-bottom: 2px solid transparent; }
+.nav a:hover { border-bottom-color: var(--rule-strong); }
+.nav a[aria-current="page"] { border-bottom-color: var(--red); }
+.nav .nav__buy { border: 1px solid var(--ink); padding: .5rem 1rem; border-bottom-width: 1px; border-radius: 2px; }
+.nav .nav__buy:hover { background: var(--ink); color: var(--paper); border-bottom-color: var(--ink); }
+.menu-btn {
+  display: none; font: 500 .9375rem var(--sans); background: none; border: 1px solid var(--ink);
+  border-radius: 2px; padding: .5rem 1rem; color: var(--ink); cursor: pointer;
+}
+
+/* ---------- Первый экран ---------- */
+.hero { padding-block: clamp(3rem, 8vw, 6.5rem) clamp(2.5rem, 6vw, 4.5rem); }
+.hero__status { font: 500 .875rem var(--sans); color: var(--muted); margin: 0 0 1.75rem; display: flex; gap: .6rem; align-items: baseline; }
+.hero__status::before { content: ""; width: .55rem; height: .55rem; border: 1.5px solid var(--red); border-radius: 50%; flex: none; transform: translateY(.05rem); }
+.hero h1 {
+  margin: 0; font-weight: 600; font-size: clamp(2.75rem, 8.4vw, 7rem); line-height: 1; letter-spacing: -.025em;
+  font-variation-settings: "opsz" 60;
+}
+.hero h1 span { display: block; }
+.hero__rule { height: 7px; margin-top: clamp(1.75rem, 4vw, 3rem); border-top: 1px solid var(--ink); border-bottom: 3px solid var(--ink); transform-origin: left center; animation: draw 1.1s cubic-bezier(.2, .7, .2, 1) both; }
+@keyframes draw { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.hero__cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem; margin-top: clamp(1.75rem, 3.5vw, 2.75rem); }
+.lede { font-size: clamp(1.2rem, 2.1vw, 1.5rem); line-height: 1.5; max-width: 34rem; margin: 0; color: var(--ink); }
+.hero__actions { display: flex; flex-wrap: wrap; gap: 1rem 1.5rem; align-items: center; }
+
+/* ---------- Кнопки ---------- */
+.btn {
+  display: inline-block; font: 500 1rem/1 var(--sans); text-decoration: none; cursor: pointer;
+  background: var(--ink); color: var(--paper); border: 1px solid var(--ink); border-radius: 2px; padding: 1rem 1.6rem;
+}
+.btn:hover { background: var(--navy-2); border-color: var(--navy-2); text-decoration: none; }
+.btn--light { background: var(--on-navy); color: var(--navy); border-color: var(--on-navy); }
+.btn--light:hover { background: #fff; border-color: #fff; }
+.btn--small { padding: .7rem 1.1rem; font-size: .9375rem; }
+.textlink { font: 500 1rem var(--sans); }
+
+/* ---------- Гроссбух: поле и секции ---------- */
+.ledger { position: relative; }
+.sec { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: clamp(2.75rem, 6vw, 5rem); border-top: 1px solid var(--rule-strong); }
+.sec__label { font: 500 .875rem/1.4 var(--sans); color: var(--muted); margin: 0 0 1rem; }
+.sec__body { min-width: 0; }
+.sec h2 { margin: 0 0 1.5rem; font-weight: 600; font-size: clamp(1.85rem, 3.6vw, 2.75rem); line-height: 1.12; letter-spacing: -.015em; max-width: 24ch; font-variation-settings: "opsz" 48; }
+.sec h3 { font-weight: 600; font-size: 1.25rem; line-height: 1.3; margin: 0 0 .5rem; }
+.prose { max-width: var(--measure); }
+.prose p { margin: 0 0 1.15rem; }
+.prose p:last-child { margin-bottom: 0; }
+.note { font: 400 .9375rem/1.55 var(--sans); color: var(--muted); max-width: var(--measure); margin: 1.5rem 0 0; }
+
+/* ---------- План счетов (список направлений) ---------- */
+.accounts { list-style: none; margin: 0; padding: 0; border-top: 3px double var(--ink); }
+.acct { display: grid; grid-template-columns: 3rem minmax(0, 1fr); column-gap: 1rem; padding: 1.6rem 0; border-bottom: 1px solid var(--rule-strong); }
+.acct__no { font: 500 .9375rem var(--sans); font-variant-numeric: tabular-nums; color: var(--red); padding-top: .55rem; }
+.acct__line { display: flex; align-items: baseline; gap: .6rem; margin: 0 0 .4rem; font-weight: 600; font-size: clamp(1.2rem, 2.2vw, 1.6rem); line-height: 1.25; }
+.acct__name { min-width: 0; letter-spacing: .02em; }
+.leader { flex: 1; min-width: 1rem; border-bottom: 2px dotted var(--rule-strong); transform: translateY(-.3em); }
+.acct__price { font: 600 1.15rem var(--sans); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.acct__desc { margin: 0; max-width: 40rem; color: var(--ink-2); }
+.acct__topics { list-style: none; margin: .9rem 0 0; padding: 0; font: 400 .9375rem/1.5 var(--sans); color: var(--muted); display: flex; flex-wrap: wrap; gap: .25rem 1.75rem; }
+.acct__buy { margin-top: 1.1rem; }
+.acct__link { text-decoration: none; }
+.acct__link:hover { text-decoration: underline; }
+
+/* ---------- Итог с двойной чертой ---------- */
+.totals { margin: 2.25rem 0 0; max-width: 34rem; font-family: var(--sans); }
+.totals div { display: flex; align-items: baseline; gap: .75rem; padding: .55rem 0; }
+.totals dt, .totals dd { margin: 0; }
+.totals dt { flex: 1; color: var(--ink-2); }
+.totals dd { font-variant-numeric: tabular-nums; font-weight: 500; }
+.totals__sum { border-top: 1px solid var(--ink); margin-top: .35rem; padding-top: .8rem !important; }
+.totals__sum dt { color: var(--ink); font-weight: 600; }
+.totals__sum dd { font: 700 1.85rem/1 var(--serif); padding-bottom: .35rem; border-bottom: 4px double var(--ink); }
+.band .totals dt { color: var(--on-navy-muted); }
+.band .totals__sum { border-top-color: var(--on-navy); }
+.band .totals__sum dt { color: var(--on-navy); }
+.band .totals__sum dd { border-bottom-color: var(--on-navy); }
+
+/* ---------- Тёмный блок ---------- */
+.band { background: var(--navy); color: var(--on-navy); }
+.band .sec { border-top: 0; }
+.band .sec__label { color: var(--on-navy-muted); }
+.band .note { color: var(--on-navy-muted); }
+.band a { color: inherit; }
+
+/* ---------- Таблица сравнения ---------- */
+.tablewrap { overflow-x: auto; margin-top: 1.5rem; -webkit-overflow-scrolling: touch; }
+table.compare { border-collapse: collapse; width: 100%; min-width: 34rem; font-size: 1rem; }
+table.compare caption { text-align: left; font: 400 .9375rem/1.55 var(--sans); color: var(--muted); padding-bottom: 1rem; max-width: var(--measure); caption-side: top; }
+table.compare th, table.compare td { text-align: left; vertical-align: top; padding: .95rem 1.25rem .95rem 0; border-bottom: 1px solid var(--rule-strong); }
+table.compare thead th { font: 600 .9375rem var(--sans); border-bottom: 3px double var(--ink); padding-top: .4rem; }
+table.compare tbody th { font: 500 .9375rem var(--sans); width: 28%; color: var(--ink); }
+table.compare td:nth-child(2) { color: var(--muted); }
+table.compare td:nth-child(3) { color: var(--ink); font-weight: 500; }
+
+/* ---------- Принципы (определения) ---------- */
+.defs { margin: 0; padding: 0; border-top: 1px solid var(--rule-strong); }
+.defs > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: .35rem; padding: 1.35rem 0; border-bottom: 1px solid var(--rule); }
+.defs dt { font-weight: 600; font-size: 1.2rem; line-height: 1.3; }
+.defs dd { margin: 0; max-width: var(--measure); color: var(--ink-2); }
+
+/* ---------- Путь (реальная последовательность) ---------- */
+.path-wrap { counter-reset: step; }
+.path { list-style: none; margin: 0; padding: 0; }
+.path > li { display: grid; grid-template-columns: 2.75rem minmax(0, 1fr); column-gap: 1rem; padding: 1.25rem 0; border-bottom: 1px solid var(--rule); position: relative; }
+.path > li::before { counter-increment: step; content: counter(step); font: 600 1.35rem/1.2 var(--sans); font-variant-numeric: tabular-nums; color: var(--red); }
+.path h3 { margin: 0 0 .3rem; }
+.path p { margin: 0; max-width: var(--measure); color: var(--ink-2); }
+.phase { margin: 2.75rem 0 .5rem; display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: baseline; justify-content: space-between; border-top: 3px double var(--ink); padding-top: .9rem; }
+.phase:first-of-type { margin-top: 0; }
+.phase h2 { margin: 0; font-size: 1.5rem; }
+.status { font: 500 .875rem var(--sans); color: var(--muted); display: inline-flex; gap: .5rem; align-items: baseline; }
+.status::before { content: ""; width: .5rem; height: .5rem; border: 1.5px solid var(--muted); border-radius: 50%; transform: translateY(.02rem); }
+
+/* ---------- Схема ---------- */
+.figure { margin: 2.5rem 0 0; max-width: 46rem; }
+.figure svg { width: 100%; height: auto; }
+.figure figcaption { font: 400 .875rem/1.5 var(--sans); color: var(--muted); margin-top: .75rem; }
+.fig-bar { fill: var(--navy); }
+.fig-total { stroke: var(--ink); stroke-width: 1.5; }
+.fig-text { font: 500 13px var(--sans); fill: var(--ink); }
+.fig-line { stroke: var(--rule-strong); stroke-width: 1; }
+
+/* ---------- Подвал ---------- */
+.foot { border-top: 3px double var(--ink); margin-top: clamp(3rem, 7vw, 6rem); padding-block: 2.5rem 3rem; font-family: var(--sans); font-size: .9375rem; color: var(--ink-2); }
+.foot__grid { display: grid; gap: 2rem; grid-template-columns: minmax(0, 1fr); }
+.foot a { text-decoration: none; }
+.foot a:hover { text-decoration: underline; }
+.foot ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
+.foot__brand { font: 700 1.1rem var(--serif); letter-spacing: .14em; color: var(--ink); margin: 0 0 .75rem; }
+.foot__motto { font-family: var(--serif); font-style: italic; color: var(--ink); margin: 0 0 .75rem; }
+.foot small { display: block; max-width: 36rem; line-height: 1.55; color: var(--muted); }
+
+/* ---------- Диалог покупки ---------- */
+dialog.buy {
+  border: 1px solid var(--ink); border-radius: 2px; padding: 0; max-width: min(30rem, calc(100vw - 2.5rem)); width: 100%;
+  background: var(--panel); color: var(--ink); font-family: var(--sans);
+}
+dialog.buy::backdrop { background: rgba(12, 34, 54, .55); }
+dialog.buy[open] { animation: pop .18s ease-out; }
+@keyframes pop { from { opacity: 0; transform: translateY(.5rem); } to { opacity: 1; transform: none; } }
+.buy__body { padding: 1.75rem 1.75rem 1.5rem; }
+.buy h2 { font: 600 1.4rem/1.25 var(--serif); margin: 0 0 .75rem; }
+.buy p { margin: 0 0 1rem; line-height: 1.55; }
+.buy__item { border-top: 3px double var(--ink); border-bottom: 1px solid var(--rule-strong); padding: .8rem 0; margin: 1rem 0; display: flex; justify-content: space-between; gap: 1rem; font-weight: 500; }
+.buy label { display: block; font-weight: 500; margin-bottom: .4rem; }
+.buy input[type="email"] { width: 100%; font: 400 1rem var(--sans); padding: .8rem .9rem; border: 1px solid var(--ink); border-radius: 2px; background: #fff; color: var(--ink); }
+.buy__error { color: #8a1f21; font-weight: 500; min-height: 1.3em; }
+.buy__actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.25rem; }
+.btn--plain { background: transparent; color: var(--ink); }
+.btn--plain:hover { background: var(--rule); border-color: var(--ink); }
+
+/* ---------- Адаптив ---------- */
+@media (min-width: 62.5rem) {
+  .hero__cols { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: end; }
+  .hero__actions { justify-content: flex-start; }
+  .ledger::before {
+    content: ""; position: absolute; top: 0; bottom: 0; left: var(--margin);
+    width: 7px; border-left: 1px solid var(--red); border-right: 1px solid var(--red); pointer-events: none;
+  }
+  .sec { grid-template-columns: var(--margin) minmax(0, 1fr); }
+  .sec__label { padding-right: 2rem; margin: .45rem 0 0; }
+  .sec__body { padding-left: 3rem; }
+  .foot__grid { grid-template-columns: 1.4fr 1fr 1fr; }
+  .defs > div { grid-template-columns: 17rem minmax(0, 1fr); gap: 2rem; }
+}
+@media (max-width: 52rem) {
+  .menu-btn { display: inline-block; }
+  .js .nav { display: none; position: absolute; left: 0; right: 0; top: 100%; background: var(--paper); border-bottom: 1px solid var(--rule-strong); padding: 1rem var(--gutter) 1.5rem; flex-direction: column; align-items: stretch; gap: .25rem; }
+  .js .nav[data-open="true"] { display: flex; }
+  .nav a { padding: .8rem 0; border-bottom: 1px solid var(--rule); }
+  .nav .nav__buy { margin-top: .75rem; text-align: center; border-bottom: 1px solid var(--ink); }
+  .brand__tag { letter-spacing: .16em; }
+  .acct { grid-template-columns: 2.25rem minmax(0, 1fr); column-gap: .5rem; }
+  .acct__line { flex-wrap: wrap; }
+  .leader { display: none; }
+  .acct__price { margin-left: auto; }
+  .path > li { grid-template-columns: 2.25rem minmax(0, 1fr); column-gap: .5rem; }
+}
+@media (max-width: 30rem) {
+  .brand__name { font-size: 1.15rem; letter-spacing: .1em; }
+  .brand__tag { display: none; }
+  body { font-size: 1.03rem; }
+  .btn { width: 100%; text-align: center; }
+  .acct__buy .btn, .hero__actions .btn { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .hero__rule, dialog.buy[open] { animation: none; }
+}
+@media print {
+  .mast, .menu-btn, .btn, .nav { display: none; }
+  body { background: #fff; }
+}
+
+==========================================
+FILE: api/_supabase.js
+==========================================
+import { createClient } from '@supabase/supabase-js';
+
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY;
+
+if (!supabaseUrl || !supabaseSecretKey) {
+  throw new Error('Missing SUPABASE_URL or SUPABASE_SECRET_KEY');
+}
+
+export const supabase = createClient(supabaseUrl, supabaseSecretKey, {
+  auth: { persistSession: false, autoRefreshToken: false }
+});
+
+==========================================
+FILE: api/access.js
+==========================================
+import { supabase } from './_supabase.js';
+
+export default async function handler(req, res) {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const source = req.method === 'GET' ? req.query : (req.body || {});
+    const email = String(source.email || '').trim().toLowerCase();
+
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Valid email is required' });
+    }
+
+    const { data: entitlements, error: entErr } = await supabase
+      .from('entitlements')
+      .select('product_id, granted_at, revoked_at')
+      .eq('email', email)
+      .is('revoked_at', null);
+
+    if (entErr) {
+      return res.status(500).json({ error: entErr.message });
+    }
+
+    const activeProductIds = [...new Set((entitlements || []).map((e) => e.product_id))];
+    if (activeProductIds.length === 0) {
+      return res.status(200).json({ has_access: false, products: [], materials: [] });
+    }
+
+    const { data: products } = await supabase
+      .from('products')
+      .select('id, slug, title, kind')
+      .in('id', activeProductIds);
+
+    const { data: materials } = await supabase
+      .from('materials')
+      .select('id, product_id, title, storage_path, version')
+      .in('product_id', activeProductIds);
+
+    return res.status(200).json({
+      has_access: true,
+      products: products || [],
+      materials: materials || []
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Access check error' });
+  }
+}
+
+==========================================
+FILE: api/create-order.js
+==========================================
+import crypto from 'crypto';
+import { supabase } from './_supabase.js';
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const { email, product_code, slug, network } = req.body || {};
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const targetSlug = String(product_code || slug || '').trim().toLowerCase();
+    const targetNetwork = String(network || process.env.USDPAY_DEFAULT_NETWORK || 'TRC20').trim().toUpperCase();
+
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.status(400).json({ error: 'Valid email is required' });
+    }
+    if (!targetSlug) {
+      return res.status(400).json({ error: 'product_code (slug) is required' });
+    }
+
+    const secretKey = process.env.USDPAY_SECRET_KEY;
+    if (!secretKey) {
+      return res.status(500).json({ error: 'Missing USDPAY_SECRET_KEY' });
+    }
+
+    const { data: product, error: prodErr } = await supabase
+      .from('products')
+      .select('id, slug, kind, title, price_cents, currency, active')
+      .eq('slug', targetSlug)
+      .eq('active', true)
+      .single();
+
+    if (prodErr || !product) {
+      return res.status(404).json({ error: 'Product not found or inactive' });
+    }
+
+    const idempotencyKey = crypto.randomUUID();
+
+    const { data: order, error: orderErr } = await supabase
+      .from('orders')
+      .insert({
+        email: cleanEmail,
+        status: 'pending',
+        total_cents: product.price_cents,
+        currency: product.currency || 'USD',
+        provider: 'usdpay',
+        idempotency_key: idempotencyKey
+      })
+      .select()
+      .single();
+
+    if (orderErr) {
+      return res.status(500).json({ error: orderErr.message });
+    }
+
+    const { error: itemErr } = await supabase
+      .from('order_items')
+      .insert({
+        order_id: order.id,
+        product_id: product.id,
+        unit_price_cents: product.price_cents
+      });
+
+    if (itemErr) {
+      return res.status(500).json({ error: itemErr.message });
+    }
+
+    const origin =
+      process.env.SITE_URL ||
+      (req.headers.origin ? String(req.headers.origin) : 'https://the-capital-zeta.vercel.app');
+    const cleanOrigin = origin.replace(/\/+$/, '');
+
+    const invoicePayload = {
+      amount: (product.price_cents / 100).toFixed(2),
+      currency: product.currency || 'USD',
+      network: targetNetwork,
+      orderId: order.id,
+      callbackUrl: process.env.USDPAY_WEBHOOK_URL || `${cleanOrigin}/api/webhook/usdpay`,
+      returnUrl: `${cleanOrigin}/?order_id=${order.id}&email=${encodeURIComponent(cleanEmail)}`
+    };
+
+    const usdpayRes = await fetch('https://usdpay.me/api/invoices', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': `${order.id}-create`
+      },
+      body: JSON.stringify(invoicePayload)
+    });
+
+    const usdpayData = await usdpayRes.json().catch(() => ({}));
+    if (!usdpayRes.ok) {
+      return res.status(502).json({
+        error: 'Failed to create usdpay invoice',
+        details: usdpayData
+      });
+    }
+
+    const invoice = usdpayData.invoice || usdpayData;
+
+    await supabase
+      .from('orders')
+      .update({
+        provider_invoice_id: invoice.id || null,
+        expires_at: invoice.expiresAt || null
+      })
+      .eq('id', order.id);
+
+    return res.status(200).json({
+      order_id: order.id,
+      invoice_id: invoice.id || null,
+      product: product.slug,
+      amount_usd: (product.price_cents / 100).toFixed(2),
+      quoted_amount: invoice.quotedPaymentAmount || invoice.exactAmount || null,
+      payment_address: invoice.paymentAddress || null,
+      network: invoice.network || targetNetwork,
+      payment_url: invoice.checkoutUrl || null,
+      expires_at: invoice.expiresAt || null
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Internal error' });
+  }
+}
+
+==========================================
+FILE: api/webhook/usdpay.js
+==========================================
+import crypto from 'crypto';
+import { supabase } from '../_supabase.js';
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const secret = process.env.USDPAY_WEBHOOK_SECRET;
+  const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {});
+  const signature = req.headers['x-usdpay-signature'] || req.headers['x-signature'] || '';
+
+  let signatureValid = true;
+  if (secret) {
+    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const sigBuf = Buffer.from(String(signature));
+    const expBuf = Buffer.from(expected);
+    signatureValid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+  }
+
+  let payload = {};
+  try {
+    payload = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+  } catch {
+    return res.status(400).json({ error: 'Invalid JSON body' });
+  }
+
+  const orderId = payload.order_id || payload.external_id || payload.metadata?.order_id || null;
+  const eventId = String(payload.event_id || payload.id || crypto.randomUUID());
+  const status = String(payload.status || '').toLowerCase();
+
+  await supabase.from('payment_events').insert({
+    provider: 'usdpay',
+    event_id: eventId,
+    order_id: orderId,
+    signature_valid: signatureValid,
+    payload,
+    received_at: new Date().toISOString()
+  });
+
+  if (!signatureValid) {
+    return res.status(401).json({ error: 'Invalid signature' });
+  }
+
+  if (!orderId) {
+    return res.status(400).json({ error: 'Missing order_id' });
+  }
+
+  if (!['paid', 'completed', 'success', 'confirmed'].includes(status)) {
+    return res.status(200).json({ ok: true, ignored_status: status });
+  }
+
+  const { data: order, error: orderErr } = await supabase
+    .from('orders')
+    .select('*')
+    .eq('id', orderId)
+    .single();
+
+  if (orderErr || !order) {
+    return res.status(404).json({ error: 'Order not found' });
+  }
+
+  if (order.status !== 'paid') {
+    await supabase
+      .from('orders')
+      .update({
+        status: 'paid',
+        paid_at: new Date().toISOString(),
+        provider_invoice_id: payload.invoice_id || payload.payment_id || order.provider_invoice_id
+      })
+      .eq('id', order.id);
+
+    const { data: items } = await supabase
+      .from('order_items')
+      .select('product_id')
+      .eq('order_id', order.id);
+
+    const productIdsToGrant = new Set();
+
+    for (const item of items || []) {
+      const { data: prod } = await supabase
+        .from('products')
+        .select('id, kind')
+        .eq('id', item.product_id)
+        .single();
+
+      if (!prod) continue;
+
+      if (prod.kind === 'bundle') {
+        const { data: bundleRows } = await supabase
+          .from('bundle_items')
+          .select('product_id')
+          .eq('bundle_id', prod.id);
+        for (const b of bundleRows || []) {
+          productIdsToGrant.add(b.product_id);
+        }
+      } else {
+        productIdsToGrant.add(prod.id);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const entitlementRows = [...productIdsToGrant].map((productId) => ({
+      email: order.email,
+      product_id: productId,
+      order_id: order.id,
+      granted_at: nowIso
+    }));
+
+    if (entitlementRows.length > 0) {
+      await supabase.from('entitlements').insert(entitlementRows);
+    }
+  }
+
+  await supabase
+    .from('payment_events')
+    .update({ processed_at: new Date().toISOString() })
+    .eq('provider', 'usdpay')
+    .eq('event_id', eventId);
+
+  return res.status(200).json({ ok: true });
+}
+
