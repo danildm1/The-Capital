@@ -1,4 +1,4 @@
-==========================================
+
 {
   "redirects": [
     { "source": "/principles.html", "destination": "/philosophy.html", "permanent": true },
