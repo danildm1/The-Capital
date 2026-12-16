@@ -1,122 +1,118 @@
-import crypto from 'crypto';
-import { supabase } from '../_supabase.js';
+import crypto from 'node:crypto'
+import { route, send, normalizeEmail, rateLimit, clientIp, hmacHex } from './_lib.js'
 
-export default async function handler(req, res) {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'))
+}
+
+function extractSignature(req) {
+  const h = req.headers || {}
+  const rawSig =
+    h['x-usdpay-signature'] ||
+    h['x-signature'] ||
+    h['x-webhook-signature'] ||
+    h['signature'] ||
+    ''
+  return String(rawSig).replace(/^sha256=/i, '').trim().toLowerCase()
+}
+
+async function readRawBody(req) {
+  if (typeof req.rawBody === 'string' || Buffer.isBuffer(req.rawBody)) {
+    return Buffer.from(req.rawBody)
   }
+  const chunks = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return Buffer.concat(chunks)
+}
 
-  const secret = process.env.USDPAY_WEBHOOK_SECRET;
-  const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {});
-  const signature = req.headers['x-usdpay-signature'] || req.headers['x-signature'] || '';
+async function grantEntitlement(db, order) {
+  const email = normalizeEmail(order.email)
+  if (!email || !order.product_id) return
 
-  let signatureValid = true;
+  const { data: existing, error: ee } = await db
+    .from('entitlements')
+    .select('id')
+    .eq('email', email)
+    .eq('product_id', order.product_id)
+    .is('revoked_at', null)
+    .maybeSingle()
+
+  if (ee) throw ee
+  if (existing) return
+
+  const { error: ie } = await db.from('entitlements').insert({
+    email,
+    product_id: order.product_id,
+    order_id: order.id,
+  })
+  if (ie) throw ie
+}
+
+async function handle(req, res, deps) {
+  const { db, env } = deps
+  if (req.method !== 'POST') return send(res, 405, { error: 'METHOD_NOT_ALLOWED' })
+  if (!rateLimit(deps, `wh:${clientIp(req)}`, 60, 60_000)) return send(res, 429, { error: 'TOO_MANY_REQUESTS' })
+
+  const rawBuf = await readRawBody(req)
+  const rawStr = rawBuf.toString('utf8')
+
+  const secret = env.USDPAY_WEBHOOK_SECRET || env.USDPAY_SECRET_KEY
   if (secret) {
-    const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
-    const sigBuf = Buffer.from(String(signature));
-    const expBuf = Buffer.from(expected);
-    signatureValid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+    const sig = extractSignature(req)
+    const expected = hmacHex(secret, rawStr).toLowerCase()
+    if (!sig || !timingSafeEqualHex(sig, expected)) {
+      return send(res, 401, { error: 'INVALID_SIGNATURE' })
+    }
   }
 
-  let payload = {};
+  let payload
   try {
-    payload = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+    payload = JSON.parse(rawStr || '{}')
   } catch {
-    return res.status(400).json({ error: 'Invalid JSON body' });
+    return send(res, 400, { error: 'INVALID_JSON' })
   }
 
-  const orderId = payload.order_id || payload.external_id || payload.metadata?.order_id || null;
-  const eventId = String(payload.event_id || payload.id || crypto.randomUUID());
-  const status = String(payload.status || '').toLowerCase();
+  const event = String(payload.event || payload.type || payload.status || '').toLowerCase()
+  const invoiceId = payload.invoice?.id || payload.invoiceId || payload.invoice_id || null
+  const orderId = payload.orderId || payload.order_id || payload.invoice?.orderId || payload.invoice?.order_id || null
 
-  await supabase.from('payment_events').insert({
-    provider: 'usdpay',
-    event_id: eventId,
-    order_id: orderId,
-    signature_valid: signatureValid,
-    payload,
-    received_at: new Date().toISOString()
-  });
+  const isPaid =
+    event === 'invoice.paid' ||
+    event === 'payment.paid' ||
+    event === 'paid' ||
+    event === 'completed' ||
+    String(payload.invoice?.status || '').toLowerCase() === 'paid'
 
-  if (!signatureValid) {
-    return res.status(401).json({ error: 'Invalid signature' });
+  if (!isPaid) {
+    return send(res, 200, { ok: true, ignored: true })
   }
 
-  if (!orderId) {
-    return res.status(400).json({ error: 'Missing order_id' });
-  }
+  let query = db.from('orders').select('*')
+  if (orderId) query = query.eq('id', orderId)
+  else if (invoiceId) query = query.eq('provider_invoice_id', invoiceId)
+  else return send(res, 400, { error: 'MISSING_ORDER_REF' })
 
-  if (!['paid', 'completed', 'success', 'confirmed'].includes(status)) {
-    return res.status(200).json({ ok: true, ignored_status: status });
-  }
-
-  const { data: order, error: orderErr } = await supabase
-    .from('orders')
-    .select('*')
-    .eq('id', orderId)
-    .single();
-
-  if (orderErr || !order) {
-    return res.status(404).json({ error: 'Order not found' });
-  }
+  const { data: order, error: oe } = await query.maybeSingle()
+  if (oe) throw oe
+  if (!order) return send(res, 404, { error: 'ORDER_NOT_FOUND' })
 
   if (order.status !== 'paid') {
-    await supabase
+    const { error: ue } = await db
       .from('orders')
       .update({
         status: 'paid',
         paid_at: new Date().toISOString(),
-        provider_invoice_id: payload.invoice_id || payload.payment_id || order.provider_invoice_id
+        provider_invoice_id: invoiceId || order.provider_invoice_id || null,
       })
-      .eq('id', order.id);
-
-    const { data: items } = await supabase
-      .from('order_items')
-      .select('product_id')
-      .eq('order_id', order.id);
-
-    const productIdsToGrant = new Set();
-
-    for (const item of items || []) {
-      const { data: prod } = await supabase
-        .from('products')
-        .select('id, kind')
-        .eq('id', item.product_id)
-        .single();
-
-      if (!prod) continue;
-
-      if (prod.kind === 'bundle') {
-        const { data: bundleRows } = await supabase
-          .from('bundle_items')
-          .select('product_id')
-          .eq('bundle_id', prod.id);
-        for (const b of bundleRows || []) {
-          productIdsToGrant.add(b.product_id);
-        }
-      } else {
-        productIdsToGrant.add(prod.id);
-      }
-    }
-
-    const nowIso = new Date().toISOString();
-    const entitlementRows = [...productIdsToGrant].map((productId) => ({
-      email: order.email,
-      product_id: productId,
-      order_id: order.id,
-      granted_at: nowIso
-    }));
-
-    if (entitlementRows.length > 0) {
-      await supabase.from('entitlements').insert(entitlementRows);
-    }
+      .eq('id', order.id)
+    if (ue) throw ue
   }
 
-  await supabase
-    .from('payment_events')
-    .update({ processed_at: new Date().toISOString() })
-    .eq('provider', 'usdpay')
-    .eq('event_id', eventId);
-
-  return res.status(200).json({ ok: true });
+  await grantEntitlement(db, order)
+  return send(res, 200, { ok: true, orderId: order.id, status: 'paid' })
 }
+
+export default route(handle)

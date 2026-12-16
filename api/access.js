@@ -1,49 +1,72 @@
-import { supabase } from './_supabase.js';
+import { route, send, normalizeEmail, SLUG_RE, rateLimit, clientIp } from './_lib.js'
 
-export default async function handler(req, res) {
+async function handle(req, res, deps) {
+  const { db } = deps
   if (req.method !== 'GET' && req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
+    return send(res, 405, { error: 'METHOD_NOT_ALLOWED' })
+  }
+  if (!rateLimit(deps, `access:${clientIp(req)}`, 30, 60_000)) {
+    return send(res, 429, { error: 'TOO_MANY_REQUESTS' })
   }
 
-  try {
-    const source = req.method === 'GET' ? req.query : (req.body || {});
-    const email = String(source.email || '').trim().toLowerCase();
+  const src = req.method === 'GET' ? req.query || {} : req.body || {}
+  const email = normalizeEmail(src.email)
+  if (!email) return send(res, 400, { error: 'INVALID_EMAIL' })
 
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: 'Valid email is required' });
-    }
+  const slug = typeof src.slug === 'string' && src.slug.trim() ? src.slug.trim().toLowerCase() : null
+  if (slug && !SLUG_RE.test(slug)) return send(res, 400, { error: 'INVALID_SLUG' })
 
-    const { data: entitlements, error: entErr } = await supabase
-      .from('entitlements')
-      .select('product_id, granted_at, revoked_at')
-      .eq('email', email)
-      .is('revoked_at', null);
+  const { data: rows, error: ee } = await db
+    .from('entitlements')
+    .select('product_id, created_at, products(id, slug, title)')
+    .eq('email', email)
+    .is('revoked_at', null)
 
-    if (entErr) {
-      return res.status(500).json({ error: entErr.message });
-    }
+  if (ee) throw ee
 
-    const activeProductIds = [...new Set((entitlements || []).map((e) => e.product_id))];
-    if (activeProductIds.length === 0) {
-      return res.status(200).json({ has_access: false, products: [], materials: [] });
-    }
+  const ownedProducts = (rows || [])
+    .map((r) => r.products)
+    .filter(Boolean)
 
-    const { data: products } = await supabase
-      .from('products')
-      .select('id, slug, title, kind')
-      .in('id', activeProductIds);
-
-    const { data: materials } = await supabase
-      .from('materials')
-      .select('id, product_id, title, storage_path, version')
-      .in('product_id', activeProductIds);
-
-    return res.status(200).json({
-      has_access: true,
-      products: products || [],
-      materials: materials || []
-    });
-  } catch (err) {
-    return res.status(500).json({ error: err.message || 'Access check error' });
+  if (!slug) {
+    return send(res, 200, {
+      ok: true,
+      email,
+      items: ownedProducts.map((p) => ({ slug: p.slug, title: p.title })),
+    })
   }
+
+  const targetProduct = ownedProducts.find((p) => p.slug === slug)
+  if (!targetProduct) {
+    return send(res, 403, { error: 'NO_ACCESS' })
+  }
+
+  const { data: material, error: me } = await db
+    .from('materials')
+    .select('slug, title, content, updated_at')
+    .eq('product_id', targetProduct.id)
+    .maybeSingle()
+
+  if (me) throw me
+  if (!material) {
+    return send(res, 200, {
+      ok: true,
+      access: true,
+      slug: targetProduct.slug,
+      title: targetProduct.title,
+      content: '',
+      note: 'MATERIAL_CONTENT_NOT_UPLOADED_YET',
+    })
+  }
+
+  return send(res, 200, {
+    ok: true,
+    access: true,
+    slug: material.slug || targetProduct.slug,
+    title: material.title || targetProduct.title,
+    content: material.content,
+    updatedAt: material.updated_at,
+  })
 }
+
+export default route(handle)

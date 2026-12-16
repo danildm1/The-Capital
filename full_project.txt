@@ -569,7 +569,7 @@ FILE: index.html
 
 <section class="hero">
 <div class="wrap">
-<p class="hero__status">Библиотека готовится к открытию. Продажи начнутся после выхода первых материалов.</p>
+<p class="hero__status"></p>
 <h1><span>Капитал создают.</span> <span>Его не находят.</span></h1>
 <div class="hero__rule" aria-hidden="true"></div>
 <div class="hero__cols">
