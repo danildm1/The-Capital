@@ -1,4 +1,3 @@
-
 (function () {
   'use strict';
   var root = document.documentElement;
@@ -31,7 +30,7 @@
     playbook: { title: 'THE PLAYBOOK', price: 2 },
     all: { title: 'Все пять направлений', price: 8 }
   };
-  var cfg = window.CAPITAL_CONFIG || { paymentsEnabled: false };
+  var cfg = Object.assign({ paymentsEnabled: true, checkoutEndpoint: '/api/checkout' }, window.CAPITAL_CONFIG || {});
   var dialog = null, lastFocus = null;
 
   function build() {
@@ -50,7 +49,12 @@
     return dialog;
   }
 
-  function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text) n.textContent = text;
+    return n;
+  }
 
   function open(slug, trigger) {
     var item = CATALOG[slug];
@@ -71,39 +75,64 @@
     close.type = 'button';
     close.addEventListener('click', function () { d.close(); });
 
-    if (!cfg.paymentsEnabled) {
-      title.textContent = 'Продажи ещё не открыты';
-      content.appendChild(row);
-      content.appendChild(el('p', '', 'Мы публикуем первые материалы библиотеки. Оплата через usdpay будет подключена к моменту открытия продаж: до этого момента купить материалы нельзя, и списаний не происходит.'));
-      actions.appendChild(close);
-    } else {
-      title.textContent = 'Оформление заказа';
-      content.appendChild(row);
-      content.appendChild(el('p', '', 'Укажите email: на него придёт доступ к купленным материалам.'));
-      var label = el('label', '', 'Email'); label.setAttribute('for', 'buy-email');
-      var input = el('input'); input.type = 'email'; input.id = 'buy-email'; input.autocomplete = 'email'; input.required = true;
-      content.appendChild(label); content.appendChild(input);
-      var go = el('button', 'btn btn--small', 'Перейти к оплате'); go.type = 'button';
-      go.addEventListener('click', function () { checkout(slug, input, err, go); });
-      actions.appendChild(go); actions.appendChild(close);
-    }
+    title.textContent = 'Оформление заказа';
+    content.appendChild(row);
+    content.appendChild(el('p', '', 'Укажите email: на него привяжем доступ к купленным материалам.'));
+
+    var label = el('label', '', 'Email');
+    label.setAttribute('for', 'buy-email');
+    var input = el('input');
+    input.type = 'email';
+    input.id = 'buy-email';
+    input.autocomplete = 'email';
+    input.required = true;
+    content.appendChild(label);
+    content.appendChild(input);
+
+    var go = el('button', 'btn btn--small', 'Перейти к оплате');
+    go.type = 'button';
+    go.addEventListener('click', function () { checkout(slug, input, err, go); });
+    actions.appendChild(go);
+    actions.appendChild(close);
+
     if (typeof d.showModal === 'function') d.showModal(); else d.setAttribute('open', '');
   }
 
   // Заказ создаёт сервер: он читает цену из своей базы и возвращает ссылку на оплату у провайдера.
   function checkout(slug, input, err, go) {
     var email = (input.value || '').trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { err.textContent = 'Введите корректный email.'; input.focus(); return; }
-    err.textContent = ''; go.disabled = true;
-    fetch(cfg.checkoutEndpoint, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: [slug], email: email })
-    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
-      .then(function (res) {
-        if (res.ok && res.body && typeof res.body.url === 'string' && /^https:\/\//.test(res.body.url)) { window.location.assign(res.body.url); return; }
-        throw new Error('checkout');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      err.textContent = 'Введите корректный email.';
+      input.focus();
+      return;
+    }
+    err.textContent = '';
+    go.disabled = true;
+
+    var endpoint = cfg.checkoutEndpoint || '/api/checkout';
+    fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [slug], email: email, consent: true })
+    })
+      .then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          return { ok: r.ok, body: j };
+        });
       })
-      .catch(function () { err.textContent = 'Не удалось создать заказ. Попробуйте ещё раз позже.'; go.disabled = false; });
+      .then(function (res) {
+        if (res.ok && res.body && typeof res.body.url === 'string' && /^https?:\/\//.test(res.body.url)) {
+          window.location.assign(res.body.url);
+          return;
+        }
+        throw new Error(res.body && res.body.error ? res.body.error : 'checkout');
+      })
+      .catch(function (e) {
+        err.textContent = e && e.message === 'INVALID_EMAIL'
+          ? 'Введите корректный email.'
+          : 'Не удалось создать заказ. Попробуйте ещё раз позже.';
+        go.disabled = false;
+      });
   }
 
   document.addEventListener('click', function (e) {
