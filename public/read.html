@@ -1,15 +1,14 @@
-
 <!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Страница не найдена. THE CAPITAL</title>
-<meta name="description" content="Страница не найдена.">
+<title>Чтение. THE CAPITAL</title>
+<meta name="description" content="Чтение купленного материала THE CAPITAL.">
 <meta name="theme-color" content="#0c2236">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Страница не найдена. THE CAPITAL">
-<meta property="og:description" content="Страница не найдена.">
+<meta property="og:title" content="Чтение. THE CAPITAL">
+<meta property="og:description" content="Чтение купленного материала THE CAPITAL.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,19 +29,20 @@
 <a href="philosophy.html">Философия</a>
 <a href="system.html">Система</a>
 <a href="community.html">Сообщество</a>
+<a href="account.html">Мои материалы</a>
 <a class="nav__buy" href="library.html#catalog">Купить материалы</a>
 </nav>
 </div>
 </header>
 <main id="main">
 
-<section class="hero">
 <div class="wrap">
-<h1>Такой страницы нет.</h1>
-<div class="hero__rule" aria-hidden="true"></div>
-<div class="hero__cols"><div class="hero__actions"><a class="btn" href="index.html">На главную</a><a class="textlink" href="library.html">В библиотеку</a></div></div>
+<p class="backlink"><a href="account.html">Мои материалы</a></p>
+<div id="reader-root" aria-live="polite">
+<noscript><p class="notice notice--error">Для чтения нужен включённый JavaScript.</p></noscript>
 </div>
-</section>
+</div>
+
 </main>
 <footer class="foot">
 <div class="wrap foot__grid">
@@ -57,6 +57,7 @@
 <li><a href="philosophy.html">Философия</a></li>
 <li><a href="system.html">Система</a></li>
 <li><a href="community.html">Сообщество</a></li>
+<li><a href="account.html">Мои материалы</a></li>
 </ul>
 </nav>
 <nav aria-label="Правовая информация">
@@ -69,5 +70,6 @@
 </footer>
 <script src="config.js"></script>
 <script src="capital.js"></script>
+<script src="reader.js"></script>
 </body>
 </html>

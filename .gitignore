@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+.vercel/
+.DS_Store
+
+# Платные тексты и готовые SQL с ними не должны попадать в публичный репозиторий.
+# Если репозиторий ПРИВАТНЫЙ и вы хотите хранить в нём историю текстов, удалите эти строки.
+materials/*.txt
+materials/*.sql
+materials/*.preview.html
+!materials/ПРИМЕР-ФОРМАТА.txt

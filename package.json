@@ -1,0 +1,20 @@
+{
+  "name": "the-capital",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\"",
+    "material:foundations": "node scripts/build-material.mjs materials/foundations.txt foundations",
+    "material:business": "node scripts/build-material.mjs materials/business.txt business",
+    "material:capital": "node scripts/build-material.mjs materials/capital.txt capital",
+    "material:casefiles": "node scripts/build-material.mjs materials/casefiles.txt casefiles",
+    "material:playbook": "node scripts/build-material.mjs materials/playbook.txt playbook"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0"
+  }
+}

@@ -1,5 +1,9 @@
-==========================================
--- THE CAPITAL: схема базы данных для продаж и выдачи материалов (Supabase / PostgreSQL).
+-- THE CAPITAL: ПОЛНАЯ УСТАНОВКА БАЗЫ ДАННЫХ. Один файл вместо schema.sql + migration-001.sql.
+-- Безопасно запускать и на пустой базе, и поверх уже созданных таблиц: существующие данные не удаляются.
+-- Запуск: Supabase → SQL Editor → New query → вставить ВЕСЬ файл → Run. Затем запустить sql/2-check.sql.
+-- ВАЖНО: файл не исполнялся в моей проверочной среде (там нет PostgreSQL). Если Supabase покажет ошибку,
+-- пришлите её текст целиком вместе с номером строки.
+
 -- Запускать целиком в SQL Editor. ВАЖНО: этот файл не исполнялся в проверочной среде (там нет PostgreSQL);
 -- выполните его сначала в тестовом проекте Supabase и пройдите чек-лист из docs/ARCHITECTURE.md.
 --
@@ -124,7 +128,7 @@ create or replace function public.create_order(p_email citext, p_slugs text[], p
 returns uuid
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_existing uuid;
@@ -172,7 +176,7 @@ create or replace function public.mark_order_paid(p_order_id uuid, p_paid_cents 
 returns table (granted integer, already_paid boolean)
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions
 as $$
 declare
   v_order   orders%rowtype;
@@ -237,3 +241,21 @@ on conflict do nothing;
 -- Закрытое хранилище материалов (файлы отдаются сервером по временным ссылкам).
 insert into storage.buckets (id, name, public) values ('materials', 'materials', false)
 on conflict (id) do nothing;
+
+
+-- ============ часть 2: дополнения для продаж и выдачи материалов ============
+-- THE CAPITAL: миграция №1. Запускать ПОСЛЕ schema.sql, один раз (повторный запуск безопасен).
+-- Добавляет то, без чего нельзя продавать и выдавать материалы.
+
+-- Ссылка на оплату у провайдера хранится в заказе: повторное нажатие «Купить» возвращает тот же счёт.
+alter table public.orders add column if not exists checkout_url text;
+
+-- Текст платного материала лежит в закрытой таблице (политик нет: читает только сервер).
+alter table public.materials add column if not exists content_html text;
+alter table public.materials alter column storage_path drop not null;
+
+-- Индекс для быстрого поиска заказа по счёту провайдера (его ищет вебхук).
+create index if not exists orders_invoice_idx on public.orders (provider, provider_invoice_id);
+
+-- Проверка после запуска: этот запрос должен вернуть 0 строк (у платных таблиц не должно быть политик чтения).
+-- select tablename, policyname from pg_policies where schemaname = 'public' and tablename in ('orders','order_items','payment_events','materials');
