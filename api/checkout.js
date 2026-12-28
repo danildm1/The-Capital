@@ -109,7 +109,7 @@ export async function handle(req, res, deps) {
   }
   const invoice = data?.invoice
   if (!resp.ok || typeof invoice?.id !== 'string' || typeof invoice?.checkoutUrl !== 'string') {
-    console.error('[checkout] неожиданный ответ провайдера: HTTP', resp.status, 'поля:', data ? Object.keys(data).join(',') : 'нет')
+  console.error('[checkout] неожиданный ответ провайдера: HTTP', resp.status, 'ответ:', JSON.stringify(data))
     return send(res, 502, { error: 'PROVIDER_ERROR' })
   }
   if (!checkoutUrlAllowed(invoice.checkoutUrl, env)) {
